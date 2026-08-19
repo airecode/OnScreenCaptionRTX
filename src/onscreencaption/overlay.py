@@ -1,8 +1,8 @@
 """The caption window: borderless, always-on-top, click-through.
 
 Tk rather than a GUI toolkit with a dependency, because it ships with CPython
-and therefore works on any ARM64 Python without a wheel hunt. The window itself
-is made transparent and non-interactive through three Win32 extended styles:
+and keeps the install to one package. The window itself is made transparent and
+non-interactive through three Win32 extended styles:
 
 * ``WS_EX_LAYERED``     - required before a colour key or alpha will apply
 * ``WS_EX_TRANSPARENT`` - mouse input passes straight through to whatever is
@@ -113,7 +113,6 @@ class Caption:
     seg_id: int
     text: str
     final: bool = False
-    refined: bool = False
     #: Rendered on its own line under `text`; empty until (or unless) a
     #: translation arrives for this segment.
     translation: str = ""
@@ -327,11 +326,11 @@ class CaptionOverlay:
     def apply(self, event: dict) -> None:
         kind = event.get("type")
         if kind == "caption":
-            self._upsert(
-                event["seg_id"], event["text"], event.get("final", False), event.get("refined", False)
-            )
+            self._upsert(event["seg_id"], event["text"], event.get("final", False))
         elif kind == "translation":
-            self._set_translation(event["seg_id"], event.get("text", ""))
+            self._set_translation(
+                event["seg_id"], event.get("text", ""), event.get("final", False)
+            )
         elif kind == "status":
             self._status = event.get("text", "")
             self._status_until = time.monotonic() + float(event.get("ttl", 4.0))
@@ -341,28 +340,32 @@ class CaptionOverlay:
             self.visible = bool(event.get("value", True))
         self._redraw()
 
-    def _upsert(self, seg_id: int, text: str, final: bool, refined: bool) -> None:
+    def _upsert(self, seg_id: int, text: str, final: bool) -> None:
         text = text.strip()
         for cap in self._captions:
             if cap.seg_id == seg_id:
-                # A partial must never overwrite a settled or refined line.
-                if cap.refined and not refined:
+                # A partial must never overwrite the settled line: the utterance
+                # is over, and what is on screen is the record of it.
+                if cap.final and not final:
                     return
-                if cap.final and not (final or refined):
+                if not text and cap.final:
                     return
-                if not text and (cap.final or cap.refined):
-                    return
-                cap.text, cap.final, cap.refined, cap.updated = text, final or refined, refined, time.monotonic()
+                cap.text, cap.final, cap.updated = text, final, time.monotonic()
                 return
         if text:
-            self._captions.append(Caption(seg_id, text, final or refined, refined))
+            self._captions.append(Caption(seg_id, text, final))
 
-    def _set_translation(self, seg_id: int, text: str) -> None:
+    def _set_translation(self, seg_id: int, text: str, final: bool = False) -> None:
         text = text.strip()
         if not text:
             return
         for cap in self._captions:
             if cap.seg_id == seg_id:
+                # Same rule as the transcript above: a translation of a line
+                # still being spoken can arrive after the finished one, and
+                # must not replace it.
+                if cap.final and not final:
+                    return
                 cap.translation = text
                 # Refresh the timer: the pair should linger from when the
                 # translation landed, not from when the transcript did.

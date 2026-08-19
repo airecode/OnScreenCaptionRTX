@@ -1,14 +1,15 @@
 """Offline unit checks for the parts that have no external dependency.
 
-These are the pieces most likely to be quietly wrong - resampling phase, the
-Mel filterbank, VAD segmentation, BPE decoding - and the ones hardest to notice
-by looking at a caption. Run after any change to capture/features/segmenter.
+These are the pieces most likely to be quietly wrong - resampling phase, VAD
+segmentation, WAV encoding, the config writer - and the ones hardest to notice
+by looking at a caption. Run after any change to capture/segmenter/configio.
 
     python tools/selfcheck.py
 """
 
 from __future__ import annotations
 
+import io
 import sys
 from pathlib import Path
 
@@ -19,7 +20,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 from onscreencaption.capture import Resampler  # noqa: E402
 from onscreencaption.configio import set_value  # noqa: E402
 from onscreencaption.config import VadConfig  # noqa: E402
-from onscreencaption.features import N_FRAMES, log_mel_spectrogram, mel_filters  # noqa: E402
+from onscreencaption.languages import code_for, name_for  # noqa: E402
 from onscreencaption.segmenter import SAMPLE_RATE, Segment, Segmenter  # noqa: E402
 
 FAILS: list[str] = []
@@ -75,30 +76,6 @@ def test_resampler() -> None:
     check("passthrough at 16k", np.array_equal(Resampler(16000, 16000)(tone[:1000]), tone[:1000]))
 
 
-def test_features() -> None:
-    print("features")
-    fb = mel_filters(80)
-    check("filterbank shape", fb.shape == (80, 201), str(fb.shape))
-    check("filterbank non-negative", bool((fb >= 0).all()))
-    check("every filter has energy", bool((fb.sum(axis=1) > 0).all()))
-    # Triangles must climb in frequency, i.e. each filter's centroid > the last.
-    centres = (fb * np.arange(fb.shape[1])).sum(1) / np.maximum(fb.sum(1), 1e-9)
-    check("filters ordered by frequency", bool((np.diff(centres) > 0).all()))
-
-    audio = np.sin(2 * np.pi * 440 * np.arange(16000) / 16000).astype(np.float32)
-    mel = log_mel_spectrogram(audio)
-    check("mel shape padded to 30s", mel.shape == (80, N_FRAMES), str(mel.shape))
-    # Whisper clamps to (max - 8) then scales by 1/4, so the span is exactly 2
-    # regardless of input level. That, not a fixed [-1, 1] window, is the
-    # invariant worth asserting.
-    check("mel dynamic range clamped to 2.0", abs((mel.max() - mel.min()) - 2.0) < 1e-4,
-          f"[{mel.min():.2f}, {mel.max():.2f}] span={mel.max() - mel.min():.4f}")
-    check("mel finite", bool(np.isfinite(mel).all()))
-
-    long_mel = log_mel_spectrogram(np.zeros(16000 * 40, dtype=np.float32))
-    check("over-long audio truncated", long_mel.shape == (80, N_FRAMES), str(long_mel.shape))
-
-
 def test_segmenter() -> None:
     print("segmenter")
     cfg = VadConfig()
@@ -131,49 +108,53 @@ def test_segmenter() -> None:
     check("silence yields no segments", not got, f"{len(got)} events")
 
 
-def test_tokenizer() -> None:
-    print("tokenizer")
-    from onscreencaption.config import Config
+def test_audio_encoding() -> None:
+    print("audio encoding")
+    import wave
+    from onscreencaption.asr.gemma4 import _clean, encode_wav
 
-    model_dir = Path(Config.load().whisper.model_dir)
-    if not (model_dir / "tokenizer.json").is_file():
-        print("  [SKIP] tokenizer.json not downloaded yet")
-        return
-    from onscreencaption.asr.whisper_tokenizer import WhisperTokenizer
+    audio = np.sin(2 * np.pi * 440 * np.arange(16000) / 16000).astype(np.float32)
+    blob = encode_wav(audio)
+    with wave.open(io.BytesIO(blob), "rb") as wf:
+        check("wav is 16 kHz mono 16-bit",
+              (wf.getframerate(), wf.getnchannels(), wf.getsampwidth()) == (16000, 1, 2),
+              f"{wf.getframerate()} Hz / {wf.getnchannels()} ch / {wf.getsampwidth() * 8}-bit")
+        pcm = np.frombuffer(wf.readframes(wf.getnframes()), dtype="<i2")
+    check("no samples lost", pcm.size == audio.size, f"{pcm.size} vs {audio.size}")
+    # 16-bit quantisation is the only thing that should have changed the signal.
+    check("round-trip within a quantisation step",
+          float(np.abs(pcm / 32767.0 - audio).max()) < 2e-4,
+          f"max delta {np.abs(pcm / 32767.0 - audio).max():.2e}")
 
-    tok = WhisperTokenizer(model_dir)
-    check("sot token found", tok.sot > 0, f"id={tok.sot}")
-    check("eot token found", tok.eot > 0, f"id={tok.eot}")
-    check("specials skipped when decoding", tok.decode([tok.sot, tok.eot]) == "")
+    # Clipping, not wrapping: a sample over 1.0 must saturate. Wrapping would
+    # turn a loud passage into full-scale noise the model cannot read at all.
+    hot = encode_wav(np.array([2.0, -2.0], dtype=np.float32))
+    with wave.open(io.BytesIO(hot), "rb") as wf:
+        loud = np.frombuffer(wf.readframes(2), dtype="<i2")
+    check("hot input clips rather than wraps", bool((np.abs(loud) == 32767).all()), str(loud))
 
-    # The prompt must come from generation_config, not guesswork: an English-only
-    # checkpoint wants [sot, notimestamps] and nothing else. The heuristic would
-    # add language/task tokens that appear in this model's own suppress list.
-    import json
+    check("refusals become empty", _clean("I'm sorry, I cannot help with that.") == "")
+    check("quotes stripped", _clean('"Hello there."') == "Hello there.")
+    check("plain text untouched", _clean("  Hello there.  ") == "Hello there.")
 
-    gen_path = model_dir / "generation_config.json"
-    gen = json.loads(gen_path.read_text(encoding="utf-8")) if gen_path.is_file() else {}
-    prompt = tok.sot_sequence("", "transcribe", gen)
-    if gen and not gen.get("is_multilingual", True):
-        expected = [gen["decoder_start_token_id"]] + [t for _, t in sorted(gen["forced_decoder_ids"])]
-        check("english-only prompt matches generation_config", prompt == expected,
-              f"{prompt} vs {expected}")
-        suppress = set(gen.get("suppress_tokens", []))
-        check("no prompt token is suppressed by the model",
-              not (set(prompt[1:]) & suppress),
-              f"overlap={sorted(set(prompt[1:]) & suppress)}")
-    else:
-        check("sot sequence built", len(prompt) >= 2, str(prompt))
-    # Round-trip a known ASCII string through the byte-level vocab.
-    ids = [i for i in range(300, 340)]
-    text = tok.decode(ids)
-    check("decode produces text", isinstance(text, str) and len(text) > 0, repr(text[:40]))
+
+def test_languages() -> None:
+    print("languages")
+    # Whatever anyone writes in config.toml has to end up as a name in the
+    # prompt: a code left as "ja" is a materially worse instruction.
+    check("code -> name", name_for("ja") == "Japanese", name_for("ja"))
+    check("name -> name", name_for("Japanese") == "Japanese")
+    check("case insensitive", name_for("JAPANESE") == "Japanese")
+    check("empty stays empty", name_for("") == "")
+    check("unknown passes through", name_for("Egyptian Arabic") == "Egyptian Arabic")
+    check("name -> code", code_for("Japanese") == "ja", code_for("Japanese"))
+    check("code round-trips", code_for(name_for("zh-Hant")) == "zh-Hant")
 
 
 def test_configio() -> None:
     print("config writer")
     src = "\n".join([
-        'backend = "npu"',
+        'title = "onscreencaption"',
         "",
         "[overlay]",
         'text_color = "#FFFFFF"',
@@ -197,13 +178,14 @@ def test_configio() -> None:
 
     b = set_value(src, "overlay", "band", True)
     check("bool written unquoted", "band = true" in b)
-    top = set_value(src, "", "backend", "cpu")
-    check("top-level key set", 'backend = "cpu"' in top)
+    top = set_value(src, "", "title", "captions")
+    check("top-level key set", 'title = "captions"' in top)
     check("other sections untouched", 'text_color = "#FFFFFF"' in top)
 
 
 def main() -> int:
-    for fn in (test_resampler, test_features, test_segmenter, test_tokenizer, test_configio):
+    for fn in (test_resampler, test_segmenter, test_audio_encoding, test_languages,
+               test_configio):
         fn()
         print()
     if FAILS:

@@ -1,9 +1,6 @@
 # On Screen Caption configuration. Every value here matches the built-in default, so you can
 # delete anything you are not changing. CLI flags override this file.
 
-# Recognition runs on the Snapdragon NPU (see [npu] below).
-backend = "npu"
-
 [audio]
 # Substring of the output device to capture. Empty follows the default speaker.
 device = ""
@@ -24,82 +21,122 @@ max_segment_s = 18.0
 # How often the on-screen line is refreshed while someone is still talking.
 partial_interval_s = 0.9
 
-[npu]
-# auto - use the NPU when QNN is present, fall back to CPU when it is not.
+[cuda]
+# Where the model runs. These become llama-server flags; nothing CUDA is loaded
+# into Python itself, which is why there is no CUDA package to install.
+#
+#   auto - the RTX when setup.ps1 installed a CUDA build, otherwise the CPU
+#   cuda - insist on the GPU
+#   cpu  - stay on the CPU (several times slower; captions lag behind speech)
 device = "auto"
-backend = "QnnHtp.dll"
-performance_mode = "burst"
-graph_opt = "3"
-fp16 = true
-context_cache = true
-# The decoder's sequence length grows every token, which HTP compiles badly.
-# Leaving it on the CPU is faster end to end; flip this to measure for yourself.
-decoder_on_npu = false
+# Layers to offload. -1 means all of them, which is what you want on any card
+# the model fits on -- a partial offload costs more in PCIe traffic than it
+# saves in compute. Lower it only if VRAM is genuinely short.
+gpu_layers = -1
+# Which card, on a multi-GPU box. Index as `nvidia-smi -L` lists them.
+main_gpu = 0
+# on | off | auto. A large win on Ampere and later; "auto" lets llama.cpp
+# decide from the compute capability it finds, and is only passed to the
+# server when you change it, since it is llama.cpp's own default.
+flash_attn = "auto"
 
-[whisper]
+[gemma4]
 # ---- MODEL ------------------------------------------------------------------
-# Switch models by pointing model_dir at a different folder under models/.
-# Download one first:  python tools/fetch_models.py whisper --model <name>
+# Gemma 4 is any-to-any: its audio encoder takes speech directly, so this one
+# model hears the audio, writes the transcript and translates it. There is no
+# separate speech-recognition model in front of it.
+#
+#   E2B   lighter and faster, good on 6-8 GB cards       ~3.4 GB download
+#   E4B   more accurate, better with accents and names   ~5.2 GB download
+#
+# Download one first:  python tools/fetch_models.py --model E4B
 # or use the GUI (gui.ps1), which lists them and downloads on demand.
 #
-#   base             multilingual, fast, weak on Chinese      ~290 MB
-#   small            multilingual, good accuracy, real-time   ~930 MB
-#   large-v3-turbo   multilingual, most accurate, heaviest    ~3.2 GB
+# Per-run override without editing this file:  run.ps1 --model E2B
 #
-# Per-run override without editing this file:  run.ps1 --model large-v3-turbo
-model_dir = "models/whisper-small-ONNX"
+#   E2B: https://huggingface.co/google/gemma-4-E2B
+#   E4B: https://huggingface.co/google/gemma-4-E4B
+model = "E4B"
+
+# Leave these empty and they are filled in from the model name above. Set them
+# to use a different quantisation, or weights kept outside the repo. Both are
+# needed: mmproj is the projector that turns audio into embeddings, and without
+# it the model loads, answers, and cannot hear a thing.
+model_path = "models/gemma-4-E4B-it-Q4_0.gguf"
+mmproj_path = "models/mmproj-gemma-4-E4B-it-Q8_0.gguf"
+
+# llama.cpp does the actual running. setup.ps1 puts a CUDA build here and On
+# Screen Caption starts it for you. Blank it out to attach to a server you
+# started yourself, at server_url.
+server_bin = "runtime/llama.cpp-cuda/llama-server.exe"
+server_url = "http://127.0.0.1:8080"
+n_ctx = 4096
+# 0 lets llama.cpp choose. Only matters when running on the CPU.
+n_threads = 0
+
+# Gemma 4 is a thinking model, and captions do not want it thinking. llama.cpp
+# routes the thoughts into a separate field and leaves the answer empty until
+# they finish, so a translation request spends its whole token budget reasoning
+# and returns nothing at all. Leave this "off". Blank it out only for a
+# llama.cpp build old enough to lack the --reasoning flag.
+reasoning = "off"
+# Appended verbatim to the llama-server command line, e.g. ["--verbose"].
+extra_args = []
 
 # ---- SPOKEN LANGUAGE --------------------------------------------------------
-# The language being heard, as an ISO 639-1 code: en, zh, ja, ko, es, fr, de, ru
-# "" auto-detects per utterance. Pinning is usually better once you know what
-# you are watching -- detection can flip mid-stream on short utterances.
-#
-# Currently pinned to Mandarin.
+# The language being heard. An ISO 639-1 code (en, zh, ja, ko, es, fr, de, ru)
+# or a name ("Japanese") -- either way it reaches the model as a name.
+# "" lets the model detect it per utterance, which it does well; pin it when
+# you already know, to stop it drifting on short or noisy segments.
 language = "ja"
 
-# The output language of a translation is ALWAYS English: Whisper has only two
-# task tokens and its translate task was trained X->English. `language` above
-# selects what is SPOKEN, never what is produced. Translating into any other
-# language would need a second model (see 'What happened to Gemma 4' in the
-# README).
+# ---- TRANSLATION ------------------------------------------------------------
+# The target language for the second caption line. Unlike a dedicated speech
+# model, Gemma 4 will translate into anything it knows, so this is a free-form
+# name rather than a fixed list: "English", "Japanese", "Traditional Chinese",
+# "Egyptian Arabic". Empty means transcript only, no second line.
 #
-# transcribe - one line, in the spoken language.
-# translate  - one line, in English, whatever is spoken.
-# both       - two lines: the transcript, with its English translation
-#              underneath. Whisper decodes twice over one encoder pass, so
-#              the second line costs a fraction of a second and no second
-#              model. English is the only translation target Whisper has.
-#              Keep overlay.max_lines at 4 or more so both rows fit.
-task = "both"
+# The transcript above it always stays verbatim in the spoken language.
+# Keep overlay.max_lines at 4 or more so both rows fit.
+target_language = "English"
 
-# With task = "both", translate the in-progress line as well, not just finished
-# sentences. One extra decode over an encoder pass already done (~0.1-0.2s).
-# Turn off to save a little power; the translation row then only fills at the
-# end of each utterance.
+# Translate the line still being spoken as well, not just finished sentences,
+# so the translation row fills in as someone talks rather than only once they
+# stop. It is a second pass over each in-progress line -- about 0.2s on an RTX
+# 3090, comfortably inside vad.partial_interval_s. Set false on a card that
+# cannot absorb it; translations then arrive at the end of each utterance.
 translate_partials = true
 
-encoder_file = "encoder_model.onnx"
-decoder_file = "decoder_model_merged.onnx"
-max_new_tokens = 180
+# Re-transcribe the in-progress utterance so a caption appears while someone is
+# still talking, rather than only once they stop. Worth having on a GeForce
+# card; turn it off on a slower one and captions simply arrive a beat later,
+# complete.
+partials = true
+partial_max_tokens = 96
+
+temperature = 0.0
+max_tokens = 256
+startup_timeout_s = 180.0
+request_timeout_s = 120.0
 
 [overlay]
 font_family = "Segoe UI Semibold"
 # Caption size in points. Also settable per-run with --font-size N, or live
 # while captions are on screen with the font_bigger / font_smaller hotkeys.
-font_size = 30
+font_size = 20
 # Height of the caption band, in rows. The band is a FIXED size and never
 # moves: text fills it from the top, and when a new caption will not fit, the
 # oldest whole caption is dropped and the rest move up, leaving the bottom
 # rows clear for what is coming. A transcript and its translation always move
-# together, so with task = "both" each caption costs 2 rows -- 4 here means
-# two captions visible at a time.
+# together, so with a target_language set each caption costs 2 rows -- 4 here
+# means two captions visible at a time.
 max_lines = 2
 width_frac = 0.8
 bottom_margin = 110
 anchor = "bottom"
 text_color = "#FFFFFF"
 partial_color = "#B9C0C8"
-# Translation line, when a translation backend is enabled in code.
+# The translation line, drawn under its transcript.
 translation_color = "#8FD0FF"
 translation_scale = 0.85
 # The background is transparent, so this outline is what keeps text readable

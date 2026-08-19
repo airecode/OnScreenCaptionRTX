@@ -4,20 +4,15 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "onscreencaption"
-version = "0.1.0"
-description = "On-screen captions for Windows 11 system audio, accelerated by the Snapdragon NPU"
+version = "0.2.0"
+description = "On-screen captions for Windows 11 system audio, transcribed by Gemma 4 on a GeForce RTX card"
 requires-python = ">=3.11"
 dependencies = [
     "numpy>=2.1",
 ]
 
-# onnxruntime is installed separately - see requirements.txt for why a marker
-# cannot pick the right wheel here.
-[project.optional-dependencies]
-# onnx is needed to freeze the encoder's dynamic batch dimension; without
-# static shapes QNN refuses the graph and everything falls back to CPU.
-npu = ["onnxruntime-qnn>=1.20", "onnx>=1.16"]
-cpu = ["onnxruntime>=1.20"]
+# There are no optional dependencies and no GPU packages: the model runs in
+# llama-server, which setup.ps1 installs into runtime/. See requirements.txt.
 
 [project.scripts]
 onscreencaption = "onscreencaption.__main__:main"

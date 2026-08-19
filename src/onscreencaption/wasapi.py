@@ -3,14 +3,14 @@
 Written by hand rather than taken from a library because the obvious candidate,
 `soundcard`, is not memory-safe on this hardware: its `_Device` re-enumerates
 the endpoint on every property access and calls methods through a device
-pointer whose owning enumerator has already been released. Measured on a
-Snapdragon X Plus, roughly one run in four dies with an access violation or a
+pointer whose owning enumerator has already been released. Measured on the
+development machine, roughly one run in four dies with an access violation or a
 heap corruption - including runs that only open a recorder and never touch a
 property. A captioning tool that randomly kills its own process is not usable,
 and the failure is inside a dependency, so the fix has to be to stop using it.
 
 Doing it directly is also the lighter option: no cffi, no wheels, nothing but
-the standard library, which is exactly what you want on Windows-on-ARM.
+the standard library.
 
 Only the pieces On Screen Caption needs are bound - enumerate render endpoints, open the
 default (or a named) one in loopback mode, and pull float32 frames off it.

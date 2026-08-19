@@ -22,32 +22,50 @@ from typing import Any
 
 from .config import ROOT, Config
 from .configio import update as write_config
-from .models import MODELS, from_dir, get as get_model
+from .languages import LANGUAGES, code_for, name_for
+from .models import MODELS, from_path, get as get_model
 from .overlay import enable_dpi_awareness
 
-#: Whisper's language codes, with names, for the spoken-language picker.
-LANGUAGES = [
-    ("", "auto-detect"), ("en", "English"), ("zh", "Chinese / Mandarin"),
-    ("ja", "Japanese"), ("ko", "Korean"), ("es", "Spanish"), ("fr", "French"),
-    ("de", "German"), ("it", "Italian"), ("pt", "Portuguese"), ("ru", "Russian"),
-    ("ar", "Arabic"), ("hi", "Hindi"), ("id", "Indonesian"), ("ms", "Malay"),
-    ("th", "Thai"), ("vi", "Vietnamese"), ("nl", "Dutch"), ("pl", "Polish"),
-    ("tr", "Turkish"), ("uk", "Ukrainian"),
-]
+#: Shown at the top of the spoken-language picker: let the model work it out.
+AUTO = "auto-detect"
+#: ...and at the top of the translation picker: transcript only, no second line.
+NO_TRANSLATION = "(none - transcript only)"
 
 
-def _lang_label(code: str) -> str:
-    for c, name in LANGUAGES:
-        if c == code:
-            return f"{name}" if not c else f"{name}  ({c})"
-    return code
+def _spoken_labels() -> list[str]:
+    return [AUTO] + [f"{name}  ({code})" for code, name in LANGUAGES]
 
 
-def _lang_code(label: str) -> str:
-    for c, name in LANGUAGES:
-        if label == (f"{name}" if not c else f"{name}  ({c})"):
-            return c
-    return ""
+def _target_labels() -> list[str]:
+    return [NO_TRANSLATION] + [name for _, name in LANGUAGES]
+
+
+def _spoken_label(value: str) -> str:
+    """config value -> what the combobox should show."""
+    name = name_for(value)
+    if not name:
+        return AUTO
+    code = code_for(value)
+    return f"{name}  ({code})" if code != name else name
+
+
+def _spoken_value(label: str) -> str:
+    """...and back again, as the ISO code config.toml prefers."""
+    if not label or label == AUTO:
+        return ""
+    return code_for(label.split("  (")[0].strip())
+
+
+def _target_value(label: str) -> str:
+    """The translation target is stored as a NAME, not a code.
+
+    It goes into a prompt rather than a lookup table, and it is also the one
+    setting someone might type by hand for a language this list does not carry
+    ("Egyptian Arabic"), which only works if names are what the file holds.
+    """
+    if not label or label == NO_TRANSLATION:
+        return ""
+    return name_for(label)
 
 
 class ControlPanel:
@@ -130,16 +148,16 @@ class ControlPanel:
 
         # The combobox holds the model NAME, never a description. Names are
         # stable; a description is not - it carries "(installed)" vs
-        # "(~930 MB download)", so it changes the moment a download finishes.
+        # "(~5200 MB download)", so it changes the moment a download finishes.
         # Selecting by description meant the box no longer matched any model
         # after a download and quietly fell back to the first one, leaving a
         # stale "not downloaded" warning on screen.
-        active = from_dir(self.cfg.whisper.model_dir)
-        self.model_var = tk.StringVar(value=(active or MODELS[0]).name)
+        active = from_path(self.cfg.gemma4.model_path)
+        self.model_var = tk.StringVar(value=(active or get_model(self.cfg.gemma4.model)).name)
         combo = ttk.Combobox(f, textvariable=self.model_var,
                              values=[m.name for m in MODELS], state="readonly", width=22)
         combo.bind("<<ComboboxSelected>>", lambda e: self._on_model_change())
-        r = self._grid(f, r, "Model", combo)
+        r = self._grid(f, r, "Model", combo, "Gemma 4 hears the audio directly")
 
         self.model_detail = ttk.Label(f, text="", foreground="#444", wraplength=620)
         self.model_detail.grid(row=r, column=1, columnspan=2, sticky="w")
@@ -153,47 +171,59 @@ class ControlPanel:
         self.dl_btn.grid(row=r, column=1, sticky="w", pady=(6, 12))
         r += 1
 
-        lang = self._combo(f, "whisper.language", _lang_label(self.cfg.whisper.language),
-                           [_lang_label(c) for c, _ in LANGUAGES], width=28)
+        lang = self._combo(f, "gemma4.language", _spoken_label(self.cfg.gemma4.language),
+                           _spoken_labels(), width=28)
         r = self._grid(f, r, "Spoken language", lang,
-                       "what is being heard; pin it if detection drifts")
-
-        task = self._combo(f, "whisper.task", self.cfg.whisper.task,
-                           ["transcribe", "translate", "both"], width=14)
-        r = self._grid(f, r, "Task", task,
-                       "both = transcript, with an English line under it")
-
-        # There is deliberately no target-language picker here. Whisper has
-        # exactly two task tokens and its translate task was trained X->English,
-        # so a target dropdown would be a control that does nothing.
-        ttk.Label(
-            f,
-            text=("Translation output is always English - Whisper has no other "
-                  "target language." + chr(10) + "The language above sets what is "
-                  "being spoken, not what is produced."),
-            foreground="#666", justify="left",
-        ).grid(row=r, column=1, columnspan=2, sticky="w", pady=(0, 8))
-        r += 1
-
-        r = self._grid(f, r, "",
-                       self._check(f, "whisper.translate_partials",
-                                   self.cfg.whisper.translate_partials,
-                                   "translate the line still being spoken, not just finished ones"))
-
-        r = self._grid(f, r, "Max tokens",
-                       self._num(f, "whisper.max_new_tokens", self.cfg.whisper.max_new_tokens),
-                       "per caption; lower trims runaway output")
+                       "what is being heard; auto-detect is usually fine")
 
         ttk.Separator(f, orient="horizontal").grid(
             row=r, column=0, columnspan=3, sticky="ew", pady=12)
         r += 1
 
-        dev = self._combo(f, "npu.device", self.cfg.npu.device,
-                          ["auto", "npu", "cpu"], width=14)
-        r = self._grid(f, r, "Compute", dev, "auto = NPU when available, else CPU")
+        # The translation target. Any language the model knows works here, not
+        # just this list - it goes into the prompt as a name, so typing one
+        # into config.toml by hand is a supported thing to do.
+        target = self._combo(
+            f, "gemma4.target_language",
+            _target_value(self.cfg.gemma4.target_language) or NO_TRANSLATION,
+            _target_labels(), width=28,
+        )
+        r = self._grid(f, r, "Translate into", target,
+                       "adds a second line under each caption")
+
+        ttk.Label(
+            f,
+            text=("The transcript is always kept verbatim in the spoken language; the"
+                  + chr(10) + "translation is drawn beneath it, tinted and slightly smaller."
+                  + chr(10) + "Allow 2 caption rows each, so raise 'Rows on screen' to 4."),
+            foreground="#666", justify="left",
+        ).grid(row=r, column=1, columnspan=2, sticky="w", pady=(0, 8))
+        r += 1
+
         r = self._grid(f, r, "",
-                       self._check(f, "npu.decoder_on_npu", self.cfg.npu.decoder_on_npu,
-                                   "also run the decoder on the NPU (usually slower)"))
+                       self._check(f, "gemma4.translate_partials",
+                                   self.cfg.gemma4.translate_partials,
+                                   "translate the line still being spoken, not just finished ones"))
+
+        ttk.Separator(f, orient="horizontal").grid(
+            row=r, column=0, columnspan=3, sticky="ew", pady=12)
+        r += 1
+
+        dev = self._combo(f, "cuda.device", self.cfg.cuda.device,
+                          ["auto", "cuda", "cpu"], width=14)
+        r = self._grid(f, r, "Compute", dev, "auto = the RTX when a CUDA build is installed")
+        r = self._grid(f, r, "GPU layers",
+                       self._num(f, "cuda.gpu_layers", self.cfg.cuda.gpu_layers),
+                       "-1 offloads the whole model; lower it only if VRAM is short")
+        r = self._grid(f, r, "Context",
+                       self._num(f, "gemma4.n_ctx", self.cfg.gemma4.n_ctx),
+                       "tokens held by the server")
+        r = self._grid(f, r, "Max tokens",
+                       self._num(f, "gemma4.max_tokens", self.cfg.gemma4.max_tokens),
+                       "per caption; lower trims runaway output")
+        r = self._grid(f, r, "",
+                       self._check(f, "gemma4.partials", self.cfg.gemma4.partials,
+                                   "caption while someone is still speaking (costs GPU time)"))
         self._on_model_change()
 
     def _tab_overlay(self, nb) -> None:
@@ -344,21 +374,17 @@ class ControlPanel:
 
     def _on_model_change(self) -> None:
         m = self._selected_model()
-        kind = "multilingual" if m.multilingual else "English only"
         # Recomputed from the filesystem every time, so a finished download is
         # reflected as soon as this runs.
         state = "installed" if m.installed() else f"not downloaded, ~{m.approx_mb} MB"
-        self.model_detail.configure(text=f"{kind}, {m.note}  -  {state}")
+        self.model_detail.configure(
+            text=f"{m.note}  -  {state}, about {m.vram_mb} MB of VRAM in use")
 
         if not m.installed():
             self.model_note.configure(
-                text=f"Not downloaded yet (~{m.approx_mb} MB). "
+                text=f"Not downloaded yet (~{m.approx_mb} MB, weights + audio projector). "
                      "Captions will not start until you download it.")
             self.dl_btn.state(["!disabled"])
-        elif not m.multilingual:
-            self.model_note.configure(
-                text="English-only build: the spoken-language setting is ignored.")
-            self.dl_btn.state(["disabled"])
         else:
             self.model_note.configure(text="")
             self.dl_btn.state(["disabled"])
@@ -386,8 +412,11 @@ class ControlPanel:
                 out[dotted] = bool(var.get())
                 continue
             raw = str(var.get()).strip()
-            if dotted == "whisper.language":
-                out[dotted] = _lang_code(raw)
+            if dotted == "gemma4.language":
+                out[dotted] = _spoken_value(raw)
+                continue
+            if dotted == "gemma4.target_language":
+                out[dotted] = _target_value(raw)
                 continue
             flag = self.vars.get(dotted + "#int")
             if flag is not None:
@@ -398,7 +427,13 @@ class ControlPanel:
             else:
                 out[dotted] = raw
 
-        out["whisper.model_dir"] = self._selected_model().config_dir
+        # All three together: the name is what anyone reads, the two paths are
+        # what llama-server is actually handed. Writing only the name would
+        # leave the previous model's files in the file.
+        model = self._selected_model()
+        out["gemma4.model"] = model.name
+        out["gemma4.model_path"] = model.config_weights
+        out["gemma4.mmproj_path"] = model.config_mmproj
         dev = self.device_var.get()
         out["audio.device"] = "" if dev.startswith("(default") else dev
         return out
@@ -501,7 +536,8 @@ class ControlPanel:
         m = self._selected_model()
         if not messagebox.askokcancel(
             "Download model",
-            f"Download Whisper {m.name}?\n\nAbout {m.approx_mb} MB from Hugging Face.",
+            f"Download Gemma 4 {m.name}?\n\nAbout {m.approx_mb} MB from Hugging Face "
+            f"({m.repo}).\nThe download resumes if you interrupt it.",
             parent=self.root,
         ):
             return
@@ -514,14 +550,14 @@ class ControlPanel:
                 self._set_status(f"{m.name} download failed (exit {code})")
 
         self._spawn([self.py, str(ROOT / "tools" / "fetch_models.py"),
-                     "whisper", "--model", m.name], f"download {m.name}", done)
+                     "--model", m.name], f"download {m.name}", done)
 
     def _start(self) -> None:
         m = self._selected_model()
         if not m.installed():
             messagebox.showwarning(
                 "Model missing",
-                f"Whisper {m.name} is not downloaded yet.\nUse 'Download this model' first.",
+                f"Gemma 4 {m.name} is not downloaded yet.\nUse 'Download this model' first.",
                 parent=self.root)
             return
         if not self.save():

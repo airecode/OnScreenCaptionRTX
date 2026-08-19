@@ -1,14 +1,15 @@
-"""Gemma 4 E4B as the transcriber, through llama.cpp's OpenAI-compatible server.
+"""Gemma 4 as the transcriber, through llama.cpp's OpenAI-compatible server.
 
-google/gemma-4-E4B-it is natively any-to-any: its ~300M-parameter audio encoder
-takes speech directly, so there is no separate ASR stage. It is reached over
-HTTP rather than loaded in-process because llama.cpp is what actually runs the
-`mmproj` audio projector well on Windows-on-ARM, and keeping it in its own
-process means a slow generation can never stall audio capture.
+google/gemma-4-E2B and google/gemma-4-E4B are natively any-to-any: the audio
+encoder takes speech directly, so there is no separate ASR stage in front of
+them. One model hears the audio, writes the transcript, and - when a target
+language is set - translates it, with the whole utterance and its own
+punctuation choices in context.
 
-Being an LLM rather than a dedicated ASR model, it is slower than the NPU path
-but understands context - it punctuates properly, gets proper nouns and jargon
-right, and can translate in the same pass. `hybrid` mode exploits exactly that.
+It is reached over HTTP rather than loaded in-process for two reasons. llama.cpp
+is what runs the `mmproj` audio projector on CUDA, and keeping generation in its
+own process means a slow one can never stall audio capture: the worst case is a
+caption that arrives late, not a gap in what was heard.
 """
 
 from __future__ import annotations
@@ -25,7 +26,8 @@ from pathlib import Path
 
 import numpy as np
 
-from ..config import Gemma4Config
+from ..config import CudaConfig, Gemma4Config
+from ..languages import name_for
 from ..log import get
 from .base import AsrBackend, Transcript
 
@@ -38,6 +40,11 @@ TRANSCRIBE_PROMPT = (
     "If the audio contains no intelligible speech, output nothing at all."
 )
 
+#: Appended when gemma4.language is pinned. The model detects the language well
+#: on its own, but short or noisy segments are where it drifts, and a caption
+#: that flips script mid-sentence is worse than one that is slightly wrong.
+LANGUAGE_HINT = " The speech is in {language}; transcribe it in that language."
+
 TRANSLATE_PROMPT = (
     "This is the transcript of the attached audio:\n"
     "---\n{text}\n---\n"
@@ -46,15 +53,6 @@ TRANSLATE_PROMPT = (
     "Output only the translation, with no commentary, no romanisation, no "
     "notes, and no quotation marks. "
     "If the audio contains no intelligible speech, output nothing at all."
-)
-
-REFINE_PROMPT = (
-    "A fast speech recogniser produced this draft transcript of the audio:\n"
-    "---\n{draft}\n---\n"
-    "Listen to the audio and output the corrected transcript. Fix misheard "
-    "words, proper nouns, technical terms, punctuation and capitalisation. "
-    "Keep it verbatim - do not summarise, translate, or add anything. "
-    "Output only the corrected transcript."
 )
 
 
@@ -71,16 +69,31 @@ def encode_wav(audio: np.ndarray, rate: int = 16000) -> bytes:
     return buf.getvalue()
 
 
+def cuda_runtime_present(server_bin: str | Path) -> bool:
+    """Is the llama.cpp build beside `server_bin` a CUDA one?
+
+    The CPU and CUDA releases ship the same `llama-server.exe`; what differs is
+    whether `ggml-cuda.dll` sits next to it. Asking the filesystem is how
+    `cuda.device = "auto"` decides, and it is also what makes `--check` able to
+    say "you have the wrong build" instead of "the GPU did not engage".
+    """
+    directory = Path(server_bin).parent
+    if not directory.is_dir():
+        return False
+    return any(directory.glob("ggml-cuda*.dll"))
+
+
 class Gemma4Backend(AsrBackend):
     name = "gemma4"
-    supports_refine = True
     supports_translation = True
 
-    def __init__(self, cfg: Gemma4Config):
+    def __init__(self, cfg: Gemma4Config, cuda: CudaConfig | None = None):
         self.cfg = cfg
+        self.cuda = cuda or CudaConfig()
         self.base_url = cfg.server_url.rstrip("/")
         self._proc: subprocess.Popen | None = None
-        self._model_id = "gemma-4-e4b"
+        self._model_id = f"gemma-4-{cfg.model.lower()}"
+        self._ngl = 0
         self._ensure_server()
 
     # -- server lifecycle --------------------------------------------------- #
@@ -95,13 +108,30 @@ class Gemma4Backend(AsrBackend):
                 f"no llama-server at {self.base_url} and gemma4.server_bin is unset.\n"
                 "Either start it yourself:\n"
                 f"  llama-server -m {self.cfg.model_path} --mmproj {self.cfg.mmproj_path} "
-                "--host 127.0.0.1 --port 8080\n"
-                "or set gemma4.server_bin in config.toml so On Screen Caption starts it."
+                "-ngl 999 --host 127.0.0.1 --port 8080\n"
+                "or run .\\setup.ps1, which installs the CUDA build and points "
+                "gemma4.server_bin at it."
             )
         self._spawn_server()
         self._model_id = self._discover_model() or self._model_id
 
-    def _spawn_server(self) -> None:
+    def _gpu_layers(self) -> int:
+        """How many layers to offload, resolved against the device setting."""
+        device = self.cuda.device.strip().lower()
+        if device == "cpu":
+            return 0
+        if device == "auto" and not cuda_runtime_present(self.cfg.server_bin):
+            log.warning(
+                "no CUDA build found next to %s - running on the CPU. Re-run "
+                ".\\setup.ps1 to install the CUDA runtime.",
+                self.cfg.server_bin,
+            )
+            return 0
+        # llama.cpp has no "all" sentinel; a number past the layer count is the
+        # idiom, and is what every offload-everything example uses.
+        return 999 if self.cuda.gpu_layers < 0 else self.cuda.gpu_layers
+
+    def _server_command(self) -> list[str]:
         binary = Path(self.cfg.server_bin)
         model = Path(self.cfg.model_path)
         mmproj = Path(self.cfg.mmproj_path)
@@ -110,18 +140,32 @@ class Gemma4Backend(AsrBackend):
                 raise FileNotFoundError(f"gemma4.{label} does not exist: {p}")
 
         port = self.base_url.rsplit(":", 1)[-1]
+        self._ngl = ngl = self._gpu_layers()
         cmd = [
             str(binary),
             "-m", str(model),
             "--mmproj", str(mmproj),
             "-c", str(self.cfg.n_ctx),
+            "-ngl", str(ngl),
             "--host", "127.0.0.1",
             "--port", port,
         ]
+        if ngl:
+            cmd += ["--main-gpu", str(self.cuda.main_gpu)]
+            # Only passed when it was actually chosen: "auto" is llama.cpp's own
+            # default, and older builds take -fa as a bare switch that a value
+            # would turn into a parse error.
+            if self.cuda.flash_attn.strip().lower() in ("on", "off"):
+                cmd += ["--flash-attn", self.cuda.flash_attn.strip().lower()]
         if self.cfg.n_threads:
             cmd += ["-t", str(self.cfg.n_threads)]
+        if self.cfg.reasoning.strip():
+            cmd += ["--reasoning", self.cfg.reasoning.strip()]
         cmd += list(self.cfg.extra_args)
+        return cmd
 
+    def _spawn_server(self) -> None:
+        cmd = self._server_command()
         log.info("starting llama-server: %s", " ".join(cmd))
         self._proc = subprocess.Popen(
             cmd,
@@ -134,10 +178,14 @@ class Gemma4Backend(AsrBackend):
         while time.time() < deadline:
             if self._proc.poll() is not None:
                 raise RuntimeError(
-                    f"llama-server exited with code {self._proc.returncode} during startup"
+                    f"llama-server exited with code {self._proc.returncode} during startup. "
+                    "Run it by hand to see why:\n  " + " ".join(cmd)
                 )
             if self._health():
-                log.info("llama-server ready")
+                log.info(
+                    "llama-server ready (%s)",
+                    f"GPU, {self._ngl} layers offloaded" if self._ngl else "CPU",
+                )
                 return
             time.sleep(1.0)
         self.close()
@@ -162,34 +210,33 @@ class Gemma4Backend(AsrBackend):
 
     # -- inference ---------------------------------------------------------- #
 
+    def _transcribe_prompt(self) -> str:
+        # A name, never a code: "the speech is in Japanese" steers the model,
+        # "the speech is in ja" mostly does not.
+        language = name_for(self.cfg.language)
+        if not language:
+            return TRANSCRIBE_PROMPT
+        return TRANSCRIBE_PROMPT + LANGUAGE_HINT.format(language=language)
+
     def warmup(self) -> None:
-        # 0.5 s of silence: loads the projector and fills the KV cache warm path.
-        self._complete(TRANSCRIBE_PROMPT, np.zeros(8000, dtype=np.float32), max_tokens=8)
+        # 0.5 s of silence: loads the projector and pays the first-token cost
+        # here rather than on the first thing anyone says.
+        self._complete(self._transcribe_prompt(), np.zeros(8000, dtype=np.float32), max_tokens=8)
         log.info("warmup complete")
 
     def transcribe(self, audio: np.ndarray, *, partial: bool = False) -> Transcript:
-        if partial:
-            # Generation is far slower than the partial cadence; running it here
-            # would only queue up results that are stale before they arrive.
+        if partial and not self.cfg.partials:
             return Transcript("", source=self.name)
         t0 = time.perf_counter()
-        text = self._complete(TRANSCRIBE_PROMPT, audio)
+        text = self._complete(
+            self._transcribe_prompt(),
+            audio,
+            max_tokens=self.cfg.partial_max_tokens if partial else None,
+        )
         return Transcript(_clean(text), source=self.name, latency_s=time.perf_counter() - t0)
 
-    def refine(self, audio: np.ndarray, draft: str) -> Transcript:
-        if not draft.strip():
-            return self.transcribe(audio)
-        t0 = time.perf_counter()
-        prompt = REFINE_PROMPT.format(draft=draft.strip())
-        text = self._complete(prompt, audio)
-        return Transcript(
-            _clean(text) or draft,
-            source=self.name,
-            latency_s=time.perf_counter() - t0,
-            refined=True,
-        )
-
     def translate(self, audio: np.ndarray, text: str, language: str) -> Transcript:
+        language = name_for(language)
         if not language or not text.strip():
             return Transcript("", source=self.name)
         t0 = time.perf_counter()
@@ -223,6 +270,12 @@ class Gemma4Backend(AsrBackend):
                 }
             ],
         }
+        if self.cfg.reasoning.strip().lower() == "off":
+            # The server flag above only exists for a server we started. This
+            # is the same instruction at the template level, so attaching to
+            # someone else's llama-server does not silently reintroduce the
+            # thinking that eats the whole token budget.
+            payload["chat_template_kwargs"] = {"enable_thinking": False}
         req = urllib.request.Request(
             f"{self.base_url}/v1/chat/completions",
             data=json.dumps(payload).encode("utf-8"),
@@ -240,10 +293,24 @@ class Gemma4Backend(AsrBackend):
             log.error("llama-server request failed: %s", exc)
             return ""
         try:
-            return body["choices"][0]["message"]["content"] or ""
+            choice = body["choices"][0]
+            content = choice["message"]["content"] or ""
         except (KeyError, IndexError, TypeError):
             log.error("unexpected response shape: %s", str(body)[:300])
             return ""
+
+        # An empty answer with a full reasoning trace means the model spent the
+        # whole budget thinking. Left unexplained this looks like "the model
+        # heard nothing", which sends you looking at the audio - the wrong end
+        # of the problem entirely.
+        if not content.strip() and choice.get("message", {}).get("reasoning_content"):
+            log.warning(
+                "the model returned only reasoning (finish=%s): thinking is enabled on "
+                "the server and consumed the token budget. Set gemma4.reasoning = \"off\" "
+                "in config.toml, or start llama-server with --reasoning off.",
+                choice.get("finish_reason", "?"),
+            )
+        return content
 
     def close(self) -> None:
         if self._proc is not None and self._proc.poll() is None:
@@ -255,8 +322,10 @@ class Gemma4Backend(AsrBackend):
         self._proc = None
 
     def describe(self) -> str:
-        extra = f" +{self.cfg.target_language}" if self.cfg.target_language else ""
-        return f"Gemma 4 E4B{extra}"
+        where = "CUDA" if self._ngl else "CPU"
+        target = name_for(self.cfg.target_language)
+        extra = f" -> {target}" if target else ""
+        return f"Gemma 4 {self.cfg.model} on {where}{extra}"
 
 
 def _clean(text: str) -> str:

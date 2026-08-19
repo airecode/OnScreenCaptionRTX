@@ -1,10 +1,10 @@
 # Virtualenv
 .venv/
 
-# Model weights — fetch with: python tools/fetch_models.py whisper
+# Model weights — fetch with: python tools/fetch_models.py --model E4B
 models/
 
-# Prebuilt llama.cpp / QNN binaries — installed by setup.ps1
+# Prebuilt llama.cpp binaries — installed by setup.ps1
 runtime/
 
 # Python build & cache artifacts

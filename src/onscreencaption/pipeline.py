@@ -1,14 +1,17 @@
 """Thread wiring.
 
-    capture thread  -> segmenter -> work queue
-    asr thread      -> fast transcribe                  -> ui queue
-    polish thread   -> slow correction, then translation -> ui queue
-    Tk main thread  -> drains ui queue, draws
+    capture thread    -> segmenter -> work queue
+    asr thread        -> transcribe            -> ui queue
+    translate thread  -> translate that text   -> ui queue
+    Tk main thread    -> drains ui queue, draws
 
-The work queue is not a plain Queue: partials are *replaceable*. If the ASR is
+The work queue is not a plain Queue: partials are *replaceable*. If the model is
 still busy when a newer partial for the same utterance arrives, the older one is
 dropped rather than queued, because showing it would be showing the past. Finals
 are never dropped.
+
+Translation runs on its own thread for the same reason the model runs in its own
+process: a caption should never wait on work that is not the caption.
 """
 
 from __future__ import annotations
@@ -72,14 +75,16 @@ class Pipeline:
         self.cfg = cfg
         self.ui_queue: queue.Queue[dict] = queue.Queue()
         self.work = WorkQueue()
-        self.refine_queue: queue.Queue[tuple[int, np.ndarray, str] | None] = queue.Queue(maxsize=4)
+        #: (seg_id, audio, transcript, final)
+        self.translate_queue: queue.Queue[tuple[int, np.ndarray, str, bool] | None] = queue.Queue(
+            maxsize=4
+        )
 
         self.listening = True
         self._stop = threading.Event()
         self.backend: AsrBackend | None = None
         self.overlay: CaptionOverlay | None = None
         self._translating = False
-        self._needs_polish = False
 
         self.segmenter = Segmenter(cfg.vad, self._on_segment)
         self.capture = LoopbackCapture(cfg.audio, self._on_audio)
@@ -102,92 +107,85 @@ class Pipeline:
             seg = self.work.get()
             if seg is None:
                 continue
+            final = seg.kind == "final"
             try:
-                result = self.backend.transcribe(seg.audio, partial=(seg.kind == "partial"))
+                result = self.backend.transcribe(seg.audio, partial=not final)
             except Exception:
                 log.exception("transcription failed")
                 continue
 
-            if result.text:
+            if not result.text:
+                continue
+
+            self.ui_queue.put(
+                {
+                    "type": "caption",
+                    "seg_id": seg.seg_id,
+                    "text": result.text,
+                    "final": final,
+                }
+            )
+            if result.translation:
                 self.ui_queue.put(
                     {
-                        "type": "caption",
+                        "type": "translation",
                         "seg_id": seg.seg_id,
-                        "text": result.text,
-                        "final": seg.kind == "final",
+                        "text": result.translation,
+                        "final": final,
                     }
                 )
-                if result.translation:
-                    self.ui_queue.put(
-                        {
-                            "type": "translation",
-                            "seg_id": seg.seg_id,
-                            "text": result.translation,
-                        }
-                    )
-                log.debug(
-                    "%s seg=%d %.2fs audio -> %.2fs compute | %s",
-                    seg.kind, seg.seg_id, seg.duration_s, result.latency_s, result.text,
-                )
+            log.debug(
+                "%s seg=%d %.2fs audio -> %.2fs compute | %s",
+                seg.kind, seg.seg_id, seg.duration_s, result.latency_s, result.text,
+            )
 
-            if seg.kind == "final" and result.text and self._needs_polish:
+            if self._wants_translation(final):
                 try:
-                    self.refine_queue.put_nowait((seg.seg_id, seg.audio, result.text))
+                    self.translate_queue.put_nowait(
+                        (seg.seg_id, seg.audio, result.text, final)
+                    )
                 except queue.Full:
-                    log.debug("polish queue full; keeping the fast transcript for seg %d", seg.seg_id)
+                    log.debug("translation queue full; skipping seg %d", seg.seg_id)
 
-    def _polish_worker(self) -> None:
-        """The slow second pass: correct the transcript, then translate it.
+    def _wants_translation(self, final: bool) -> bool:
+        if not self._translating:
+            return False
+        return final or self.cfg.gemma4.translate_partials
 
-        Both steps publish as soon as they finish, so a correction is not held
-        hostage to a translation that takes another few seconds.
-        """
+    def _translate_worker(self) -> None:
+        """The second pass over a segment, in the configured target language."""
         assert self.backend is not None
+        language = self.cfg.gemma4.target_language
         while not self._stop.is_set():
             try:
-                item = self.refine_queue.get(timeout=0.25)
+                item = self.translate_queue.get(timeout=0.25)
             except queue.Empty:
                 continue
             if item is None:
                 break
-            seg_id, audio, draft = item
-            text = draft
-
-            if self.backend.supports_refine:
-                try:
-                    result = self.backend.refine(audio, draft)
-                except Exception:
-                    log.exception("refinement failed")
-                else:
-                    if result.text and result.text.strip() != draft.strip():
-                        text = result.text
-                        self.ui_queue.put(
-                            {
-                                "type": "caption",
-                                "seg_id": seg_id,
-                                "text": text,
-                                "final": True,
-                                "refined": True,
-                            }
-                        )
-
-            if self._translating:
-                lang = self.cfg.gemma4.target_language
-                try:
-                    result = self.backend.translate(audio, text, lang)
-                except Exception:
-                    log.exception("translation failed")
-                    continue
-                if result.text:
-                    log.debug("translated seg=%d (%.2fs) -> %s", seg_id, result.latency_s, result.text)
-                    self.ui_queue.put(
-                        {"type": "translation", "seg_id": seg_id, "text": result.text}
-                    )
+            seg_id, audio, text, final = item
+            try:
+                result = self.backend.translate(audio, text, language)
+            except Exception:
+                log.exception("translation failed")
+                continue
+            if result.text:
+                log.debug(
+                    "translated seg=%d (%.2fs) -> %s", seg_id, result.latency_s, result.text
+                )
+                self.ui_queue.put(
+                    {
+                        "type": "translation",
+                        "seg_id": seg_id,
+                        "text": result.text,
+                        "final": final,
+                    }
+                )
 
     # -- lifecycle ----------------------------------------------------------- #
 
     def start(self) -> None:
-        log.info("loading backend %r ...", self.cfg.backend)
+        log.info("loading Gemma 4 %s ...", self.cfg.gemma4.model)
         t0 = time.perf_counter()
         self.backend = build(self.cfg)
         self.backend.warmup()
@@ -196,28 +194,20 @@ class Pipeline:
         wanted_language = self.cfg.gemma4.target_language.strip()
         self._translating = bool(wanted_language) and self.backend.supports_translation
         if wanted_language and not self._translating:
-            # Say what is actually active, not what was configured: with
-            # backend="hybrid" and Gemma 4 unreachable, "the hybrid backend
-            # cannot translate" reads as nonsense when hybrid is exactly what
-            # was asked for. The real cause is the engine that fell back.
             log.warning(
                 "translation into %r requested, but the active backend (%s) cannot "
-                "translate - transcripts only. Translation needs Gemma 4: fetch it with "
-                "`python tools/fetch_models.py gemma4`, then run llama-server (or set "
-                "gemma4.server_bin in config.toml so On Screen Caption starts it).",
+                "translate - transcripts only.",
                 wanted_language, self.backend.describe(),
             )
-        self._needs_polish = self.backend.supports_refine or self._translating
 
         self.capture.start()
         self._spawn(self._asr_worker, "onscreencaption-asr")
-        if self._needs_polish:
-            self._spawn(self._polish_worker, "onscreencaption-polish")
-
-        label = self.backend.describe()
         if self._translating:
-            label += f" -> {wanted_language}"
-        self.ui_queue.put({"type": "status", "text": f"onscreencaption - {label}", "ttl": 6.0})
+            self._spawn(self._translate_worker, "onscreencaption-translate")
+
+        self.ui_queue.put(
+            {"type": "status", "text": f"onscreencaption - {self.backend.describe()}", "ttl": 6.0}
+        )
 
     def _spawn(self, target, name: str) -> None:
         t = threading.Thread(target=target, name=name, daemon=True)
@@ -238,7 +228,7 @@ class Pipeline:
         self._stop.set()
         self.work.close()
         try:
-            self.refine_queue.put_nowait(None)
+            self.translate_queue.put_nowait(None)
         except queue.Full:
             pass
         self.capture.stop()

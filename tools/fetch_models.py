@@ -1,12 +1,16 @@
-"""Download the models On Screen Caption needs, straight from the Hugging Face CDN.
+"""Download the Gemma 4 weights On Screen Caption needs, from the Hugging Face CDN.
 
-Plain urllib on purpose: no huggingface_hub, no requests, nothing that needs a
-wheel to exist for Windows-on-ARM.
+Plain urllib on purpose: no huggingface_hub, no requests, nothing beyond what
+the app itself already depends on. Downloads resume, which matters when the
+files are several gigabytes.
 
-    python tools/fetch_models.py whisper                        # the default model
-    python tools/fetch_models.py whisper --model large-v3-turbo
-    python tools/fetch_models.py gemma4                    # ~4.9 GB, for Gemma 4
-    python tools/fetch_models.py whisper gemma4
+    python tools/fetch_models.py                    # the default variant
+    python tools/fetch_models.py --model E2B        # the lighter one
+    python tools/fetch_models.py --model all        # both
+
+Each variant is two files: the weights, and the `mmproj` projector that turns
+audio into embeddings. Without the projector the model loads and answers, but
+cannot hear.
 """
 
 from __future__ import annotations
@@ -21,27 +25,12 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 MODELS = ROOT / "models"
 
-# The registry lives in src/onscreencaption/models.py so the downloader, the CLI and the
-# GUI cannot drift apart about what a model name means.
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
-from onscreencaption.models import DEFAULT as DEFAULT_WHISPER  # noqa: E402
-from onscreencaption.models import BY_NAME as WHISPER_MODELS  # noqa: E402
-from onscreencaption.models import get as get_model  # noqa: E402
-
-WHISPER_FILES = [
-    "config.json",
-    "generation_config.json",
-    "preprocessor_config.json",
-    "tokenizer.json",
-    "onnx/encoder_model.onnx",
-    "onnx/decoder_model_merged.onnx",
-]
-
-GEMMA_REPO = "ggml-org/gemma-4-E4B-it-GGUF"
-GEMMA_FILES = [
-    "gemma-4-E4B-it-Q4_0.gguf",
-    "mmproj-gemma-4-E4B-it-Q8_0.gguf",
-]
+# The registry lives in src/onscreencaption/models.py so the downloader, the CLI
+# and the GUI cannot drift apart about what a model name means.
+sys.path.insert(0, str(ROOT / "src"))
+from onscreencaption.models import DEFAULT  # noqa: E402
+from onscreencaption.models import MODELS as REGISTRY  # noqa: E402
+from onscreencaption.models import Gemma4Model, get as get_model  # noqa: E402
 
 
 def hf_url(repo: str, filename: str) -> str:
@@ -56,29 +45,20 @@ def human(n: float) -> str:
     return f"{n:.1f}GB"
 
 
-def download(repo: str, filename: str, dest_dir: Path, optional: bool = False) -> Path | None:
+def download(repo: str, filename: str, dest_dir: Path) -> Path:
     dest = dest_dir / filename
     dest.parent.mkdir(parents=True, exist_ok=True)
     tmp = dest.with_suffix(dest.suffix + ".part")
 
     url = hf_url(repo, filename)
-    req = urllib.request.Request(url, headers={"User-Agent": "onscreencaption/0.1"})
+    req = urllib.request.Request(url, headers={"User-Agent": "onscreencaption/0.2"})
 
-    # Resume a half-finished download rather than starting the GGUF over.
+    # Resume a half-finished download rather than starting a 4 GB file over.
     have = tmp.stat().st_size if tmp.exists() else 0
     if have:
         req.add_header("Range", f"bytes={have}-")
 
-    try:
-        resp = urllib.request.urlopen(req, timeout=60)
-    except urllib.error.HTTPError as exc:
-        # Models under ~2 GB keep their weights inside the .onnx file, so the
-        # companion .onnx_data simply does not exist for them. A 404 here is
-        # the normal answer, not a failure.
-        if optional and exc.code == 404:
-            return None
-        raise
-    with resp:
+    with urllib.request.urlopen(req, timeout=60) as resp:
         total = int(resp.headers.get("Content-Length", 0)) + have
         if dest.exists() and total and dest.stat().st_size == total:
             print(f"  {filename}: already present")
@@ -109,58 +89,44 @@ def download(repo: str, filename: str, dest_dir: Path, optional: bool = False) -
     return dest
 
 
-def fetch_whisper(model: str = DEFAULT_WHISPER) -> None:
-    spec = get_model(model)
-    out = spec.path
-    kind = "multilingual" if spec.multilingual else "English only"
-    print(f"Whisper {spec.name} ({kind}, {spec.note}, ~{spec.approx_mb} MB) -> {out}")
-    for name in WHISPER_FILES:
-        download(spec.repo, name, out)
-        # Anything over the 2 GB protobuf limit stores its weights beside the
-        # graph in <name>.onnx_data. Missing it leaves a 400 KB .onnx stub that
-        # loads, looks installed, and then fails at inference.
-        if name.endswith(".onnx"):
-            download(spec.repo, name + "_data", out, optional=True)
-    print("Whisper ready.")
-
-    if model != DEFAULT_WHISPER:
-        rel = spec.config_dir
-        print(
-            "\nPoint On Screen Caption at it by editing config.toml:\n"
-            "\n  [whisper]\n"
-            f'  model_dir = "{rel}"\n'
-            '  language  = ""        # "" auto-detects; or force one, e.g. "ja", "zh", "es"\n'
-        )
-    print()
-
-
-def fetch_gemma4() -> None:
-    print(f"Gemma 4 E4B GGUF -> {MODELS}  (~4.9 GB, this takes a while)")
-    for name in GEMMA_FILES:
-        download(GEMMA_REPO, name, MODELS)
-    print("Gemma 4 ready.\n")
+def fetch(spec: Gemma4Model) -> None:
+    print(f"Gemma 4 {spec.name} ({spec.note}, ~{spec.approx_mb} MB) -> {MODELS}")
+    print(f"  from {spec.repo}  (converted from {spec.source})")
+    for name in (spec.weights, spec.mmproj):
+        download(spec.repo, name, MODELS)
+    print(f"Gemma 4 {spec.name} ready.")
+    print(f'  Use it with:  run.ps1 --model {spec.name}')
+    print(f'  Or permanently, in config.toml:  [gemma4] model = "{spec.name}"\n')
 
 
 def main() -> int:
-    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument("what", nargs="+", choices=("whisper", "gemma4", "all"))
+    p = argparse.ArgumentParser(
+        description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
+    )
     p.add_argument(
-        "--model", default=DEFAULT_WHISPER, choices=sorted(WHISPER_MODELS),
-        help="which Whisper checkpoint to fetch; the '.en' one cannot do other languages",
+        "--model", default=DEFAULT,
+        help="which variant to fetch: " + ", ".join(m.name for m in REGISTRY) + ", or all",
     )
     args = p.parse_args()
 
-    targets = set(args.what)
-    if "all" in targets:
-        targets = {"whisper", "gemma4"}
+    if args.model.strip().lower() == "all":
+        targets = list(REGISTRY)
+    else:
+        try:
+            targets = [get_model(args.model)]
+        except KeyError as exc:
+            print(exc.args[0], file=sys.stderr)
+            return 2
+
     try:
-        if "whisper" in targets:
-            fetch_whisper(args.model)
-        if "gemma4" in targets:
-            fetch_gemma4()
+        for spec in targets:
+            fetch(spec)
     except KeyboardInterrupt:
         print("\ninterrupted - rerun to resume")
         return 130
+    except urllib.error.HTTPError as exc:
+        print(f"\ndownload failed: HTTP {exc.code} {exc.reason}", file=sys.stderr)
+        return 1
     return 0
 
 

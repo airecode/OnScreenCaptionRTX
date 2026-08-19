@@ -10,7 +10,11 @@ from typing import Any
 # Repo root = .../onscreencaption  (this file lives at <root>/src/onscreencaption/config.py)
 ROOT = Path(__file__).resolve().parents[2]
 MODELS_DIR = ROOT / "models"
+RUNTIME_DIR = ROOT / "runtime"
 CACHE_DIR = ROOT / ".cache"
+
+#: Where setup.ps1 unpacks the CUDA build of llama.cpp.
+DEFAULT_SERVER_BIN = RUNTIME_DIR / "llama.cpp-cuda" / "llama-server.exe"
 
 
 @dataclass
@@ -19,7 +23,7 @@ class AudioConfig:
     #: Empty means "whatever Windows currently calls the default output".
     device: str = ""
     #: Hint only. WASAPI shared mode dictates the rate, so the real endpoint
-    #: rate wins (this laptop's runs at 192 kHz); this just sizes the poll
+    #: rate wins (some machines run at 192 kHz); this just sizes the poll
     #: interval until the true rate is known.
     capture_rate: int = 48000
     #: Frames per poll, used with the endpoint rate to pick a sleep interval.
@@ -51,63 +55,88 @@ class VadConfig:
 
 
 @dataclass
-class NpuConfig:
-    #: "npu" -> QNN/Hexagon, "cpu" -> ORT CPU EP, "auto" -> NPU with CPU fallback.
+class CudaConfig:
+    """How much of the model goes onto the GeForce card.
+
+    Everything here ends up as llama-server flags; nothing is loaded in this
+    process, which is why there is no CUDA package in the requirements.
+    """
+
+    #: "cuda" -> offload to the RTX, "cpu" -> stay on the CPU,
+    #: "auto" -> CUDA when the runtime has a CUDA build, else CPU.
     device: str = "auto"
-    #: QNN backend library. QnnHtp.dll is the Hexagon tensor accelerator.
-    backend: str = "QnnHtp.dll"
-    #: burst | sustained_high_performance | high_performance | balanced | power_saver
-    performance_mode: str = "burst"
-    #: HTP graph optimisation level 1-3; 3 compiles slowest but runs fastest.
-    graph_opt: str = "3"
-    #: Run fp32 graphs in fp16 on HTP. Required for un-quantised Whisper exports.
-    fp16: bool = True
-    #: Cache the compiled QNN context binary so later starts skip recompilation.
-    context_cache: bool = True
-    #: The decoder has a dynamic sequence length, which HTP handles poorly.
-    #: Keeping it on CPU is measurably faster end-to-end. Set true to experiment.
-    decoder_on_npu: bool = False
-
-
-@dataclass
-class WhisperConfig:
-    #: Local directory holding encoder_model.onnx / decoder_model_merged.onnx.
-    model_dir: str = str(MODELS_DIR / "whisper-small-ONNX")
-    #: File names inside model_dir/onnx.
-    encoder_file: str = "encoder_model.onnx"
-    decoder_file: str = "decoder_model_merged.onnx"
-    #: ISO 639-1 code of the spoken language; "" auto-detects per utterance.
-    language: str = ""
-    task: str = "transcribe"
-    #: With task="both", also translate the in-progress line, not just finished
-    #: utterances. Costs one extra decode over an encoder pass that is already
-    #: done (~0.1-0.2s), and is what keeps the translation row populated while
-    #: someone is still speaking instead of only at the end.
-    translate_partials: bool = True
-    max_new_tokens: int = 180
+    #: Layers to offload. -1 means "all of them", which is what you want on any
+    #: card that fits the model - a partial offload costs more in PCIe traffic
+    #: than it saves in compute.
+    gpu_layers: int = -1
+    #: Which card, on a multi-GPU box. Index as `nvidia-smi -L` lists them.
+    main_gpu: int = 0
+    #: on | off | auto. Flash attention is a large win on Ampere and later;
+    #: "auto" lets llama.cpp decide from the compute capability it finds.
+    flash_attn: str = "auto"
+    #: Keep the weights resident in VRAM between requests.
+    keep_model_loaded: bool = True
 
 
 @dataclass
 class Gemma4Config:
+    """Gemma 4, reached over llama.cpp's OpenAI-compatible HTTP server.
+
+    The model is any-to-any: its audio encoder takes speech directly, so this
+    is the whole recognition stack - there is no separate ASR model in front
+    of it.
+    """
+
+    #: Registry name: "E2B" (lighter, faster) or "E4B" (more accurate).
+    #: See models.py; changing this is what `--model` does.
+    model: str = "E4B"
     #: llama.cpp server exposing the OpenAI-compatible API.
     server_url: str = "http://127.0.0.1:8080"
-    #: Optional: path to llama-server.exe. If set, On Screen Caption starts it for you.
-    server_bin: str = ""
-    model_path: str = str(MODELS_DIR / "gemma-4-E4B-it-Q4_0.gguf")
-    #: Audio/vision projector. Without it the model cannot hear.
-    mmproj_path: str = str(MODELS_DIR / "mmproj-gemma-4-E4B-it-Q8_0.gguf")
+    #: Path to llama-server.exe. On Screen Caption starts it for you; point this
+    #: somewhere else to use your own build, or blank it to attach to a server
+    #: you started yourself.
+    server_bin: str = str(DEFAULT_SERVER_BIN)
+    #: Weights and audio/vision projector. Both are filled in from the registry
+    #: entry for `model` unless you set them explicitly.
+    model_path: str = ""
+    #: Without the projector the model cannot hear.
+    mmproj_path: str = ""
     n_ctx: int = 4096
     n_threads: int = 0  # 0 -> llama.cpp picks
-    #: Extra llama-server flags, e.g. ["--device", "GPUOpenCL0"] for Adreno.
+    #: Gemma 4 is a thinking model, and captions do not want it thinking.
+    #: llama.cpp routes the thoughts into `reasoning_content` and leaves
+    #: `content` empty until they end, so a translation request spends the
+    #: whole token budget reasoning and returns nothing at all. "off" is the
+    #: only sensible setting here; blank it out to leave the server's default
+    #: alone, e.g. for a build that predates the flag.
+    reasoning: str = "off"
+    #: Extra llama-server flags, appended verbatim.
     extra_args: list[str] = field(default_factory=list)
     startup_timeout_s: float = 180.0
     request_timeout_s: float = 120.0
     temperature: float = 0.0
     max_tokens: int = 256
-    #: Empty = transcript only. Set to a language name ("English", "Japanese",
-    #: "Traditional Chinese") and Gemma 4 adds a translation line underneath the
-    #: transcript. The transcript itself is always kept verbatim.
+    #: ISO 639-1 code or a language name for what is being SPOKEN, e.g. "ja".
+    #: "" lets the model work it out per utterance, which it does well; pin it
+    #: when you already know, to stop it drifting on short or noisy segments.
+    language: str = ""
+    #: TRANSLATION TARGET. Empty means transcript only. Set to a language name
+    #: ("English", "Japanese", "Traditional Chinese") and each caption gets a
+    #: translation on the line beneath it. The transcript stays verbatim.
     target_language: str = ""
+    #: Translate the line still being spoken as well, not just finished ones,
+    #: so the second row fills in as someone talks instead of only once they
+    #: stop. It is a second pass per partial - measured at ~0.2s on an RTX
+    #: 3090, which is well inside the partial cadence. Turn it off on a card
+    #: that cannot absorb it; the translation then appears at end of utterance.
+    translate_partials: bool = True
+    #: Re-transcribe the in-progress utterance so a caption appears while
+    #: someone is still talking. Worth having on a GeForce card; turn it off on
+    #: a slower one and captions will simply appear a beat later, complete.
+    partials: bool = True
+    #: Token budget for those in-progress passes. They are replaced within a
+    #: second, so there is no point letting one run long.
+    partial_max_tokens: int = 96
 
 
 @dataclass
@@ -157,13 +186,9 @@ class HotkeyConfig:
 
 @dataclass
 class Config:
-    #: "npu" is the only backend config.toml ships. "gemma4"/"hybrid" still
-    #: exist in asr/ but are not wired up; see README.
-    backend: str = "npu"
     audio: AudioConfig = field(default_factory=AudioConfig)
     vad: VadConfig = field(default_factory=VadConfig)
-    npu: NpuConfig = field(default_factory=NpuConfig)
-    whisper: WhisperConfig = field(default_factory=WhisperConfig)
+    cuda: CudaConfig = field(default_factory=CudaConfig)
     gemma4: Gemma4Config = field(default_factory=Gemma4Config)
     overlay: OverlayConfig = field(default_factory=OverlayConfig)
     hotkeys: HotkeyConfig = field(default_factory=HotkeyConfig)
@@ -175,14 +200,32 @@ class Config:
         if p.is_file():
             with open(p, "rb") as fh:
                 _merge(cfg, tomllib.load(fh))
+        cfg._resolve_model()
         cfg._resolve_paths()
         return cfg
+
+    def _resolve_model(self) -> None:
+        """Fill model_path / mmproj_path in from the registry entry.
+
+        Keeps `model = "E2B"` as the one thing to change when switching, while
+        still letting anyone who wants a different quantisation write the two
+        paths out by hand - whatever is set explicitly is left alone.
+        """
+        from .models import get as get_model
+
+        try:
+            spec = get_model(self.gemma4.model)
+        except KeyError:
+            return
+        if not self.gemma4.model_path:
+            self.gemma4.model_path = spec.config_weights
+        if not self.gemma4.mmproj_path:
+            self.gemma4.mmproj_path = spec.config_mmproj
 
     def _resolve_paths(self) -> None:
         """Make relative paths in config.toml mean 'relative to the repo',
         not 'relative to wherever you happened to run onscreencaption from'."""
         for obj, attr in (
-            (self.whisper, "model_dir"),
             (self.gemma4, "model_path"),
             (self.gemma4, "mmproj_path"),
             (self.gemma4, "server_bin"),
@@ -204,6 +247,12 @@ class Config:
             if not hasattr(target, leaf):
                 raise KeyError(f"unknown config key: {dotted}")
             setattr(target, leaf, _coerce(getattr(target, leaf), value))
+        if "gemma4.model" in overrides:
+            # A new variant means new weights; drop whatever the old one
+            # resolved to so the registry can fill them in again.
+            self.gemma4.model_path = ""
+            self.gemma4.mmproj_path = ""
+            self._resolve_model()
         self._resolve_paths()
 
 

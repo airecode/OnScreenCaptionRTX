@@ -1,7 +1,11 @@
-"""The Whisper checkpoints On Screen Caption knows how to fetch and switch between.
+"""The Gemma 4 checkpoints On Screen Caption knows how to fetch and switch between.
 
 One registry, imported by the downloader, the CLI and the GUI, so a model name
 means the same thing everywhere and adding one is a single-line change.
+
+Two files make up a usable checkpoint: the weights, and the `mmproj` projector
+that turns audio into the embeddings the model reads. Without the projector the
+model loads and answers, but cannot hear.
 """
 
 from __future__ import annotations
@@ -11,93 +15,102 @@ from pathlib import Path
 
 from .config import MODELS_DIR
 
-#: Files that must be present for a checkpoint to be usable.
-REQUIRED_FILES = (
-    "config.json",
-    "generation_config.json",
-    "preprocessor_config.json",
-    "tokenizer.json",
-    "onnx/encoder_model.onnx",
-    "onnx/decoder_model_merged.onnx",
-)
-
 
 @dataclass(frozen=True)
-class WhisperModel:
+class Gemma4Model:
     name: str
+    #: Where the GGUF conversion lives. The upstream weights are `source`.
     repo: str
-    multilingual: bool
+    #: The model card the conversion was made from, for anyone who wants the
+    #: original safetensors instead.
+    source: str
+    weights: str
+    mmproj: str
     approx_mb: int
+    #: Rough steady-state VRAM with the whole model offloaded.
+    vram_mb: int
     note: str
 
     @property
-    def dir_name(self) -> str:
-        return self.repo.split("/")[-1]
+    def weights_path(self) -> Path:
+        return MODELS_DIR / self.weights
 
     @property
-    def path(self) -> Path:
-        return MODELS_DIR / self.dir_name
+    def mmproj_path(self) -> Path:
+        return MODELS_DIR / self.mmproj
 
-    #: What to write into config.toml's whisper.model_dir.
+    #: What to write into config.toml's gemma4.model_path / mmproj_path.
     @property
-    def config_dir(self) -> str:
-        return f"models/{self.dir_name}"
+    def config_weights(self) -> str:
+        return f"models/{self.weights}"
+
+    @property
+    def config_mmproj(self) -> str:
+        return f"models/{self.mmproj}"
 
     def installed(self) -> bool:
-        if not all((self.path / f).is_file() for f in REQUIRED_FILES):
-            return False
-        return all(self._weights_present(f) for f in REQUIRED_FILES
-                   if f.endswith(".onnx"))
+        return all(self._complete(p) for p in (self.weights_path, self.mmproj_path))
 
-    def _weights_present(self, rel: str) -> bool:
-        """Guard against a graph whose external weights never arrived.
+    @staticmethod
+    def _complete(path: Path) -> bool:
+        """A GGUF that is present and not obviously a truncated download.
 
-        ONNX splits models over the 2 GB protobuf limit into a small graph file
-        plus a <name>.onnx_data blob. Downloading only the graph leaves a few
-        hundred KB that passes an is_file() check and then fails at inference,
-        so treat a suspiciously small .onnx with no companion as not installed.
+        The downloader writes to `<name>.part` and renames on success, so a
+        stub should not survive - but a file copied in by hand, or left by an
+        older version, still can. Anything under 64 MB is not a Gemma 4 file.
         """
-        onnx = self.path / rel
-        if (self.path / (rel + "_data")).is_file():
-            return True
-        return onnx.stat().st_size > 10 * 1024 * 1024
+        return path.is_file() and path.stat().st_size > 64 * 1024 * 1024
 
     def label(self) -> str:
-        kind = "multilingual" if self.multilingual else "English only"
         state = "installed" if self.installed() else f"~{self.approx_mb} MB download"
-        return f"{self.name}  -  {kind}, {self.note}  ({state})"
+        return f"{self.name}  -  {self.note}  ({state})"
 
 
-MODELS: tuple[WhisperModel, ...] = (
-    WhisperModel("base", "onnx-community/whisper-base-ONNX", True, 290,
-                 "fast, weak on Chinese"),
-    WhisperModel("small", "onnx-community/whisper-small-ONNX", True, 930,
-                 "good accuracy, ~0.14x real time"),
-    WhisperModel("large-v3-turbo", "onnx-community/whisper-large-v3-turbo-ONNX", True, 3200,
-                 "most accurate, ~0.55x real time"),
+MODELS: tuple[Gemma4Model, ...] = (
+    Gemma4Model(
+        "E2B",
+        "ggml-org/gemma-4-E2B-it-GGUF",
+        "https://huggingface.co/google/gemma-4-E2B",
+        "gemma-4-E2B-it-Q4_0.gguf",
+        "mmproj-gemma-4-E2B-it-Q8_0.gguf",
+        3400,
+        4500,
+        "lighter and faster, good on 6-8 GB cards",
+    ),
+    Gemma4Model(
+        "E4B",
+        "ggml-org/gemma-4-E4B-it-GGUF",
+        "https://huggingface.co/google/gemma-4-E4B",
+        "gemma-4-E4B-it-Q4_0.gguf",
+        "mmproj-gemma-4-E4B-it-Q8_0.gguf",
+        5200,
+        6500,
+        "more accurate, better with accents and proper nouns",
+    ),
 )
 
 BY_NAME = {m.name: m for m in MODELS}
-DEFAULT = "small"
+DEFAULT = "E4B"
 
 
-def get(name: str) -> WhisperModel:
+def get(name: str) -> Gemma4Model:
+    """Look a model up by name, case-insensitively ('e2b' == 'E2B')."""
     try:
-        return BY_NAME[name]
+        return BY_NAME[str(name).strip().upper()]
     except KeyError:
         raise KeyError(
             f"unknown model {name!r}; choose from {', '.join(BY_NAME)}"
         ) from None
 
 
-def from_dir(model_dir: str | Path) -> WhisperModel | None:
-    """Reverse-lookup: which registry entry does this model_dir point at?"""
-    want = Path(model_dir).name.lower()
+def from_path(model_path: str | Path) -> Gemma4Model | None:
+    """Reverse-lookup: which registry entry does this weights file point at?"""
+    want = Path(model_path).name.lower()
     for m in MODELS:
-        if m.dir_name.lower() == want:
+        if m.weights.lower() == want:
             return m
     return None
 
 
-def installed() -> list[WhisperModel]:
+def installed() -> list[Gemma4Model]:
     return [m for m in MODELS if m.installed()]
